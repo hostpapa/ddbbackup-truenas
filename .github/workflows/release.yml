@@ -1,0 +1,243 @@
+# The store repository's .github/workflows/release.yml (DDB-457). An admin
+# commits it there (the publishing App has no permission to change
+# workflows), and the build server's publish refuses while that copy differs
+# from this one: change it here first.
+#
+# Pushes the image to ghcr.io and makes a draft release public, only after
+# checking them again, as TerraMaster's release workflow does
+# (terramaster/store/github/release.yml). The build server pushes main,
+# creates the release as a draft with the image (ddbbackup-truenas_<ver>.tar.gz,
+# as docker save writes it), its .sha256, and the image's source packages with
+# image-packages.txt and SHA256SUMS, and pushes the tag last, which starts this
+# workflow; nothing here builds anything. Checked: the tag (the App's, on
+# main), the version is above every published release, the draft's assets and
+# their digests, the checksum, that docker-compose.yml runs this version, and
+# the gate on the repository, the image and the sources, with the denylist
+# from the DDB_DENYLIST secret (checked against the build server's by its
+# SHA-256, which the build server puts in the tag's message): every layer of
+# ours, the AlmaLinux layer as exactly its packages, each source package's
+# AlmaLinux signature (publish/README.md, "Container images").
+#
+# Then skopeo pushes the tarball's image as ghcr.io/hostpapa/ddbbackup-truenas:<ver>
+# with this workflow's own token, and checks the registry holds that image (its
+# configuration's digest, which is its ID). A version tag already there, left
+# by a run that failed after pushing it, must hold exactly this image: a
+# version's image never changes. Only then is the release published, its
+# assets read again first so none can be swapped during the checks, and only
+# after that does :latest move to the new version. If anything fails, the
+# draft is deleted, so nobody can publish it by hand; the build server's
+# publish then resumes, pushing the tag again. Releases are immutable once
+# published.
+#
+# The token is given only to the steps that use it (gh, skopeo login), never
+# to the ones that parse the image and the sources (the gate, rpm).
+name: release
+
+# Only the publishing App can create or move tags (the ddb-tags ruleset).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    # The release environment holds DDB_DENYLIST and lets only main and v*
+    # tags use it.
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      IMAGE: ghcr.io/hostpapa/ddbbackup-truenas
+      # The draft's assets, one per line, to see whether they changed.
+      ASSETS_JQ: '.assets | sort_by(.name) | .[] | "\(.id) \(.size) \(.digest) \(.name)"'
+    steps:
+      # The tag's message carries the build server's denylist SHA-256.
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "bad tag '$TAG'"; exit 1; }
+          obj=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          [ "${obj%% *}" = tag ] || { echo "$TAG is not an annotated tag"; exit 1; }
+          want=$(gh api "repos/$GH_REPO/git/tags/${obj#* }" --jq .message |
+                 sed -n 's/^Denylist SHA-256 \([0-9a-f]\{64\}\)$/\1/p')
+          [ -n "$want" ] || { echo "$TAG's message has no denylist SHA-256"; exit 1; }
+          { echo "DENYLIST_SHA256=$want"
+            echo "VER=${TAG#v}"
+            echo "ASSET=ddbbackup-truenas_${TAG#v}.tar.gz"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the version goes up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh release list --exclude-drafts --limit 1000 --json tagName \
+                     --jq '.[].tagName | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | ltrimstr("v")' |
+                   sort -V | tail -n 1)
+          if [ -n "$latest" ] && ! dpkg --compare-versions "$VER" gt "$latest"; then
+            echo "$TAG is not above the published v$latest: a version only goes up."
+            exit 1
+          fi
+
+      - name: Find the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rels=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"")
+          if [ -z "$rels" ] || [ "$(wc -l <<< "$rels")" != 1 ] || [ "${rels#* }" != true ]; then
+            echo "Expected one draft release for $TAG, found (id, draft): ${rels:-none}"
+            exit 1
+          fi
+          echo "REL_ID=${rels% *}" >> "$GITHUB_ENV"
+
+      - name: Checkout the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The build server tags only main's newest commit.
+      - name: Check the tag is on main
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main ||
+            { echo "$TAG is not on main"; exit 1; }
+
+      - name: Get gitleaks
+        run: bash .github/scan/get-gitleaks.sh "$RUNNER_TEMP/gitleaks"
+
+      # The gate reads the image's rpm database and checks the sources'
+      # signatures with rpm.
+      - name: Get rpm
+        run: command -v rpm > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq rpm; }
+
+      - name: Get the denylist
+        env:
+          DENYLIST: ${{ secrets.DDB_DENYLIST }}
+        run: |
+          [ -n "$DENYLIST" ] || { echo "The release environment has no DDB_DENYLIST secret."; exit 1; }
+          printf '%s\n' "$DENYLIST" > "$RUNNER_TEMP/denylist.txt"
+          have=$(python3 -I .github/scan/custom_rules.py --digest "$RUNNER_TEMP/denylist.txt")
+          if [ "$have" != "$DENYLIST_SHA256" ]; then
+            echo "DDB_DENYLIST differs from the build server's list: update the secret, then run the publish again (it resumes and pushes the tag again)."
+            exit 1
+          fi
+
+      # The image, its .sha256, and the sources: every .src.rpm, with
+      # image-packages.txt and SHA256SUMS. Nothing else.
+      - name: Download the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GH_REPO/releases/$REL_ID" --jq "$ASSETS_JQ" > "$RUNNER_TEMP/assets.txt"
+          while read -r _ _ _ name; do
+            case "$name" in
+              "$ASSET" | "$ASSET.sha256" | SHA256SUMS | image-packages.txt) ;;
+              *.src.rpm) [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "bad asset name '$name'"; exit 1; } ;;
+              *) echo "unexpected asset: $name"; exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/assets.txt"
+          for name in "$ASSET" "$ASSET.sha256" SHA256SUMS image-packages.txt; do
+            grep -q " $name\$" "$RUNNER_TEMP/assets.txt" || { echo "the draft has no $name"; exit 1; }
+          done
+          gh release download "$TAG" -D "$RUNNER_TEMP/dl"
+          while read -r _ _ digest name; do
+            got=$(sha256sum < "$RUNNER_TEMP/dl/$name" | cut -d' ' -f1)
+            [ "$digest" = null ] || [ "$digest" = "sha256:$got" ] || { echo "$name doesn't match its digest"; exit 1; }
+          done < "$RUNNER_TEMP/assets.txt"
+          # One line, naming the image: sha256sum -c would pass a record of any
+          # other file that matches.
+          if [ "$(wc -l < "$RUNNER_TEMP/dl/$ASSET.sha256")" != 1 ] ||
+             [ "$(awk '{print $2}' "$RUNNER_TEMP/dl/$ASSET.sha256")" != "$ASSET" ]; then
+            echo "$ASSET.sha256 isn't the checksum of $ASSET"; exit 1
+          fi
+          (cd "$RUNNER_TEMP/dl" && sha256sum -c "$ASSET.sha256")
+          mkdir "$RUNNER_TEMP/sources"
+          mv "$RUNNER_TEMP"/dl/*.src.rpm "$RUNNER_TEMP/dl/SHA256SUMS" "$RUNNER_TEMP/dl/image-packages.txt" "$RUNNER_TEMP/sources/"
+
+      - name: Check docker-compose.yml runs this version
+        run: |
+          grep -q -x -F "    image: $IMAGE:$VER" docker-compose.yml ||
+            { echo "docker-compose.yml doesn't run $IMAGE:$VER"; exit 1; }
+
+      - name: Scan the repository, the image and its sources
+        run: >-
+          bash .github/scan/gate.sh --tree . --files .github/scan/files.txt
+          --image "$RUNNER_TEMP/dl/$ASSET" --image-packages "$RUNNER_TEMP/sources/image-packages.txt"
+          --sources "$RUNNER_TEMP/sources"
+          --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" --denylist "$RUNNER_TEMP/denylist.txt"
+
+      # The image's ID is its configuration's digest, which the tarball's
+      # manifest names (blobs/sha256/<id>, or <id>.json from older Docker),
+      # and which the registry's manifest names too: skopeo copies the image
+      # from the tarball as it is, without Docker's image store in between.
+      - name: Push the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          config_of() {
+            python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["config"]["digest"])' "$1"
+          }
+          id=$(tar -xzOf "$RUNNER_TEMP/dl/$ASSET" manifest.json | python3 -I -c '
+          import json, re, sys
+          m = json.load(sys.stdin)
+          assert len(m) == 1, "not one image"
+          h = re.fullmatch(r"(?:blobs/sha256/)?([0-9a-f]{64})(?:\.json)?", m[0]["Config"])
+          assert h, "unexpected Config " + m[0]["Config"]
+          print(h.group(1))')
+          command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          gunzip -c "$RUNNER_TEMP/dl/$ASSET" > "$RUNNER_TEMP/image.tar"
+          printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          if skopeo inspect --raw "docker://$IMAGE:$VER" > "$RUNNER_TEMP/existing.json" 2> /dev/null; then
+            have=$(config_of "$RUNNER_TEMP/existing.json")
+            [ "$have" = "sha256:$id" ] || { echo "$IMAGE:$VER already holds another image ($have): a version's image never changes"; exit 1; }
+            echo "$IMAGE:$VER already holds this image"
+          else
+            skopeo copy "docker-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE:$VER"
+          fi
+          skopeo inspect --raw "docker://$IMAGE:$VER" > "$RUNNER_TEMP/pushed.json"
+          have=$(config_of "$RUNNER_TEMP/pushed.json")
+          [ "$have" = "sha256:$id" ] || { echo "the registry's $IMAGE:$VER isn't the tarball's image ($have)"; exit 1; }
+          echo "$IMAGE:$VER is image sha256:$id"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          now=$(gh api "repos/$GH_REPO/releases/$REL_ID" --jq "$ASSETS_JQ")
+          [ "$now" = "$(cat "$RUNNER_TEMP/assets.txt")" ] || { echo "The draft's assets changed during the checks."; exit 1; }
+          gh api -X PATCH "repos/$GH_REPO/releases/$REL_ID" -F draft=false -f make_latest=true --jq '"Published \(.html_url)"'
+
+      # Only once the release is public. If this alone fails, the release is
+      # out and :latest still names the previous version: tag and push it by
+      # hand (skopeo copy, as below; a re-run would stop at "Find the draft").
+      - name: Move latest to it
+        run: skopeo copy --preserve-digests "docker://$IMAGE:$VER" "docker://$IMAGE:latest"
+
+      # A failed draft must not stay where anyone with write access could
+      # publish it. Only drafts of this tag: a published release is never
+      # touched.
+      - name: Delete the draft after a failure
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          for id in $(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+            echo "Deleted draft release $id of $TAG. Fix the cause, then publish again."
+          done

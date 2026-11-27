@@ -9,10 +9,13 @@
 # creates the release as a draft with the image (ddbbackup-truenas_<ver>.tar.gz,
 # as docker save writes it), its .sha256, and the image's source packages with
 # image-packages.txt and SHA256SUMS, and pushes the tag last, which starts this
-# workflow; nothing here builds anything. Checked: the tag (the App's, on
-# main), the version is above every published release, the draft's assets and
-# their digests, the checksum, that docker-compose.yml runs this version, and
-# the gate on the repository, the image and the sources, with the denylist
+# workflow; nothing here builds anything. The draft carries the version's
+# docker-compose.yml too, so the store README's install link (the latest
+# release's) only ever names an image that is out. Checked: the tag (the
+# App's, on main), the version is above every published release, the draft's
+# assets and their digests, the checksum, that docker-compose.yml runs this
+# version and is the tag's, and the gate on the repository, the image and the
+# sources, with the denylist
 # from the DDB_DENYLIST secret (checked against the build server's by its
 # SHA-256, which the build server puts in the tag's message): every layer of
 # ours, the AlmaLinux layer as exactly its packages, each source package's
@@ -22,12 +25,18 @@
 # with this workflow's own token, and checks the registry holds that image (its
 # configuration's digest, which is its ID). A version tag already there, left
 # by a run that failed after pushing it, must hold exactly this image: a
-# version's image never changes. Only then is the release published, its
-# assets read again first so none can be swapped during the checks, and only
-# after that does :latest move to the new version. If anything fails, the
-# draft is deleted, so nobody can publish it by hand; the build server's
-# publish then resumes, pushing the tag again. Releases are immutable once
-# published.
+# version's image never changes, so only the registry's answer that there is
+# no such tag lets the push go ahead, never a read that failed
+# (.github/scan/registry.sh). The image must be pullable without signing in,
+# as a TrueNAS pulls it. Only then is the release published, its assets read
+# again first so none can be swapped during the checks, and only after that
+# does :latest move to the new version. If anything fails, the draft is
+# deleted, so nobody can publish it by hand; the build server's publish then
+# resumes, pushing the tag again. Releases are immutable once published.
+#
+# Run by hand on main (Actions -> release -> Run workflow), it only moves
+# :latest to the newest published release's image, checked against that
+# release's tarball: the repair if moving it failed after a release went out.
 #
 # The token is given only to the steps that use it (gh, skopeo login), never
 # to the ones that parse the image and the sources (the gate, rpm).
@@ -37,6 +46,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -54,7 +64,7 @@ jobs:
   release:
     # The release environment holds DDB_DENYLIST and lets only main and v*
     # tags use it.
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -136,8 +146,8 @@ jobs:
             exit 1
           fi
 
-      # The image, its .sha256, and the sources: every .src.rpm, with
-      # image-packages.txt and SHA256SUMS. Nothing else.
+      # The image, its .sha256, docker-compose.yml, and the sources: every
+      # .src.rpm, with image-packages.txt and SHA256SUMS. Nothing else.
       - name: Download the draft
         env:
           GH_TOKEN: ${{ github.token }}
@@ -145,12 +155,12 @@ jobs:
           gh api "repos/$GH_REPO/releases/$REL_ID" --jq "$ASSETS_JQ" > "$RUNNER_TEMP/assets.txt"
           while read -r _ _ _ name; do
             case "$name" in
-              "$ASSET" | "$ASSET.sha256" | SHA256SUMS | image-packages.txt) ;;
+              "$ASSET" | "$ASSET.sha256" | docker-compose.yml | SHA256SUMS | image-packages.txt) ;;
               *.src.rpm) [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "bad asset name '$name'"; exit 1; } ;;
               *) echo "unexpected asset: $name"; exit 1 ;;
             esac
           done < "$RUNNER_TEMP/assets.txt"
-          for name in "$ASSET" "$ASSET.sha256" SHA256SUMS image-packages.txt; do
+          for name in "$ASSET" "$ASSET.sha256" docker-compose.yml SHA256SUMS image-packages.txt; do
             grep -q " $name\$" "$RUNNER_TEMP/assets.txt" || { echo "the draft has no $name"; exit 1; }
           done
           gh release download "$TAG" -D "$RUNNER_TEMP/dl"
@@ -172,6 +182,8 @@ jobs:
         run: |
           grep -q -x -F "    image: $IMAGE:$VER" docker-compose.yml ||
             { echo "docker-compose.yml doesn't run $IMAGE:$VER"; exit 1; }
+          cmp -s "$RUNNER_TEMP/dl/docker-compose.yml" docker-compose.yml ||
+            { echo "the release's docker-compose.yml isn't the tag's"; exit 1; }
 
       - name: Scan the repository, the image and its sources
         run: >-
@@ -180,39 +192,50 @@ jobs:
           --sources "$RUNNER_TEMP/sources"
           --gitleaks "$RUNNER_TEMP/gitleaks/gitleaks" --denylist "$RUNNER_TEMP/denylist.txt"
 
-      # The image's ID is its configuration's digest, which the tarball's
-      # manifest names (blobs/sha256/<id>, or <id>.json from older Docker),
-      # and which the registry's manifest names too: skopeo copies the image
-      # from the tarball as it is, without Docker's image store in between.
+      # skopeo copies the image from the tarball as it is, without Docker's
+      # image store in between, so its ID (its configuration's digest) is
+      # the same in the registry.
       - name: Push the image
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
         run: |
-          config_of() {
-            python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["config"]["digest"])' "$1"
-          }
-          id=$(tar -xzOf "$RUNNER_TEMP/dl/$ASSET" manifest.json | python3 -I -c '
-          import json, re, sys
-          m = json.load(sys.stdin)
-          assert len(m) == 1, "not one image"
-          h = re.fullmatch(r"(?:blobs/sha256/)?([0-9a-f]{64})(?:\.json)?", m[0]["Config"])
-          assert h, "unexpected Config " + m[0]["Config"]
-          print(h.group(1))')
+          source .github/scan/registry.sh
+          id=$(image_id "$RUNNER_TEMP/dl/$ASSET")
           command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
           gunzip -c "$RUNNER_TEMP/dl/$ASSET" > "$RUNNER_TEMP/image.tar"
           printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
-          if skopeo inspect --raw "docker://$IMAGE:$VER" > "$RUNNER_TEMP/existing.json" 2> /dev/null; then
-            have=$(config_of "$RUNNER_TEMP/existing.json")
-            [ "$have" = "sha256:$id" ] || { echo "$IMAGE:$VER already holds another image ($have): a version's image never changes"; exit 1; }
+          # Before the first release, the package may not exist yet.
+          [ -n "$(newest_release)" ] || export NO_PACKAGE_YET=1
+          config_at "$VER"
+          if [ -n "$CONFIG" ]; then
+            [ "$CONFIG" = "sha256:$id" ] || { echo "$IMAGE:$VER already holds another image ($CONFIG): a version's image never changes"; exit 1; }
             echo "$IMAGE:$VER already holds this image"
           else
             skopeo copy "docker-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE:$VER"
           fi
-          skopeo inspect --raw "docker://$IMAGE:$VER" > "$RUNNER_TEMP/pushed.json"
-          have=$(config_of "$RUNNER_TEMP/pushed.json")
-          [ "$have" = "sha256:$id" ] || { echo "the registry's $IMAGE:$VER isn't the tarball's image ($have)"; exit 1; }
+          config_at "$VER"
+          [ "$CONFIG" = "sha256:$id" ] || { echo "the registry's $IMAGE:$VER isn't the tarball's image (${CONFIG:-no such tag})"; exit 1; }
+          echo "IMAGE_ID=$id" >> "$GITHUB_ENV"
           echo "$IMAGE:$VER is image sha256:$id"
+
+      # A TrueNAS pulls without signing in. GHCR makes a new package private,
+      # so the first release stops here until the package is made public
+      # (publish/README.md, "The TrueNAS store"); the publish's rerun then
+      # finds the image already pushed.
+      - name: Check anyone can pull it
+        run: |
+          for try in 1 2 3; do
+            if skopeo inspect --raw --no-creds "docker://$IMAGE:$VER" > "$RUNNER_TEMP/public.json"; then
+              have=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["config"]["digest"])' "$RUNNER_TEMP/public.json")
+              [ "$have" = "sha256:$IMAGE_ID" ] || { echo "$IMAGE:$VER, pulled without signing in, isn't the tarball's image ($have)"; exit 1; }
+              echo "Anyone can pull $IMAGE:$VER"
+              exit 0
+            fi
+            [ "$try" = 3 ] || sleep 15
+          done
+          echo "$IMAGE:$VER can't be pulled without signing in. A new ghcr.io package is private: make it public, then run the publish again."
+          exit 1
 
       - name: Publish
         env:
@@ -223,10 +246,16 @@ jobs:
           gh api -X PATCH "repos/$GH_REPO/releases/$REL_ID" -F draft=false -f make_latest=true --jq '"Published \(.html_url)"'
 
       # Only once the release is public. If this alone fails, the release is
-      # out and :latest still names the previous version: tag and push it by
-      # hand (skopeo copy, as below; a re-run would stop at "Find the draft").
+      # out and :latest still names the previous version: run this workflow
+      # by hand on main (Actions -> release -> Run workflow), which moves it
+      # to the newest published release. A re-run of this run would stop at
+      # "Find the draft".
       - name: Move latest to it
-        run: skopeo copy --preserve-digests "docker://$IMAGE:$VER" "docker://$IMAGE:latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source .github/scan/registry.sh
+          move_latest "$VER" "$IMAGE_ID"
 
       # A failed draft must not stay where anyone with write access could
       # publish it. Only drafts of this tag: a published release is never
@@ -237,7 +266,47 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
-          for id in $(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do
+          # A lookup that failed is not "no draft": say so, and fail.
+          for try in 1 2 3; do
+            ids=$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id") && break
+            if [ "$try" = 3 ]; then
+              echo "Couldn't list the releases, so a draft of $TAG may still be there: delete it by hand (Releases)."
+              exit 1
+            fi
+            sleep 10
+          done
+          for id in $ids; do
             gh api -X DELETE "repos/$GH_REPO/releases/$id"
             echo "Deleted draft release $id of $TAG. Fix the cause, then publish again."
           done
+
+  # Run by hand on main: :latest to the newest published release's image.
+  latest:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      IMAGE: ghcr.io/hostpapa/ddbbackup-truenas
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Move latest to the newest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          source .github/scan/registry.sh
+          ver=$(newest_release)
+          [ -n "$ver" ] || { echo "No published release yet."; exit 0; }
+          gh release download "v$ver" -p "ddbbackup-truenas_$ver.tar.gz" -D "$RUNNER_TEMP/dl"
+          id=$(image_id "$RUNNER_TEMP/dl/ddbbackup-truenas_$ver.tar.gz")
+          command -v skopeo > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq skopeo; }
+          printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$ACTOR" --password-stdin
+          move_latest "$ver" "$id"

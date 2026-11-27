@@ -1,0 +1,66 @@
+# Files in a container image's first layer (its AlmaLinux packages) that
+# aren't byte for byte a package's file, and may be there anyway (DDB-457):
+# what the packages' install scripts write, and the rpm database.
+# image_os_check.py stops the gate on any file there that is neither a
+# package's, nor one a package declares as made by its install scripts
+# (%ghost), nor a configuration file (%config), nor listed here.
+#
+#   <path> <type> [<rule>,...]
+#
+# <path> is from the layer's root; * matches within one part of a name,
+# never across a /. <type> is what the file must be: file, empty (a file of
+# no bytes) or symlink. The rules (email, private-ip, key-file) are the only
+# ones a listed file skips, because its upstream content always trips them;
+# a %ghost or %config file listed here skips them too. Every file that isn't
+# a package's gets every other rule, the archive check among them.
+#
+# Keep it short, and exact: add a file an install script makes, never one of
+# ours, and skip a rule only for content that is upstream's.
+
+# The rpm database: the installed packages' headers, from which the image's
+# package list is read. The headers carry their packagers' and authors'
+# addresses (changelogs).
+/var/lib/rpm/Basenames file email
+/var/lib/rpm/Conflictname file email
+/var/lib/rpm/Dirnames file email
+/var/lib/rpm/Enhancename file email
+/var/lib/rpm/Filetriggername file email
+/var/lib/rpm/Group file email
+/var/lib/rpm/Installtid file email
+/var/lib/rpm/Name file email
+/var/lib/rpm/Obsoletename file email
+/var/lib/rpm/Packages file email
+/var/lib/rpm/Providename file email
+/var/lib/rpm/Recommendname file email
+/var/lib/rpm/Requirename file email
+/var/lib/rpm/Sha1header file email
+/var/lib/rpm/Sigmd5 file email
+/var/lib/rpm/Suggestname file email
+/var/lib/rpm/Supplementname file email
+/var/lib/rpm/Transfiletriggername file email
+/var/lib/rpm/Triggername file email
+/var/lib/rpm/.dbenv.lock empty
+/var/lib/rpm/.rpm.lock empty
+
+# alternatives(8), run by p11-kit-trust's install script, which also links
+# p11-kit-trust.so to the library alternatives picks.
+/etc/alternatives/libnssckbi.so.x86_64 symlink
+/var/lib/alternatives/libnssckbi.so.x86_64 file
+/usr/lib64/p11-kit-trust.so symlink
+
+# An empty file where a system has the null device: dnf leaves it in the
+# folder it installs into.
+/dev/null empty
+
+# glibc's install script regenerates the gconv module cache (iconvconfig).
+/usr/lib64/gconv/gconv-modules.cache file
+
+# update-ca-trust, run by ca-certificates' install script, writes the CA
+# bundles from the package's own trust source (all %ghost): certificate files
+# by name, and the binary ones carry the CAs' contact addresses.
+/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem file key-file
+/etc/pki/ca-trust/extracted/pem/email-ca-bundle.pem file key-file
+/etc/pki/ca-trust/extracted/pem/objsign-ca-bundle.pem file key-file
+/etc/pki/ca-trust/extracted/openssl/ca-bundle.trust.crt file key-file
+/etc/pki/ca-trust/extracted/java/cacerts file email
+/etc/pki/ca-trust/extracted/edk2/cacerts.bin file email

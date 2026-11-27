@@ -1,0 +1,79 @@
+# Data Deposit Box for TrueNAS SCALE, version 0.1.398.
+#
+# Install: Apps > Discover Apps > (menu) > Install via YAML, and paste this
+# file. TrueNAS SCALE 24.10 "Electric Eel" and later only; earlier releases
+# used Kubernetes and won't take it. See README.md for the steps.
+#
+# Every path below is a path on your TrueNAS and must be edited to match
+# your pool and datasets before installing.
+
+services:
+  ddbbackup:
+    # Update: paste the newer version's file (keeping your paths), or change
+    # the version at the end of this line, then Save.
+    image: ghcr.io/hostpapa/ddbbackup-truenas:0.1.398
+    container_name: ddbbackup
+    restart: unless-stopped
+    # No privileges beyond the ones it starts with, and no Linux
+    # capabilities: it runs as an ordinary user, listens above port 1024 and
+    # reads files.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+    ports:
+      # The app's setup page: http://<your TrueNAS>:44883/ . The page's own
+      # links use 44883, so keep it on both sides.
+      - "44883:44883"
+
+    environment:
+      # Where the app looks for data to back up. Must match the folder the
+      # data mounts below go under.
+      DDB_BACKUP_ROOT: /data
+
+    # create_host_path: false on every mount, so a mistyped path stops the
+    # install instead of creating an empty folder there: an empty data folder
+    # would back up nothing, and an empty state folder would register a new
+    # device. Create the two state folders before installing.
+    volumes:
+      # --- The app's state. Both are required. ------------------------------
+      # /etc/ddb holds this device's registration and backup selection. Lose
+      # it and the app registers again as a new device.
+      - type: bind
+        source: /mnt/tank/apps/ddbbackup/etc
+        target: /etc/ddb
+        bind:
+          create_host_path: false
+      # The app's logs.
+      - type: bind
+        source: /mnt/tank/apps/ddbbackup/logs
+        target: /var/log/ddb
+        bind:
+          create_host_path: false
+
+      # --- The data to back up ---------------------------------------------
+      # Read-only: the app never needs to write to what it backs up. Add one
+      # entry per dataset, each under /data. Files are restored as downloads
+      # from the Data Deposit Box web portal.
+      - type: bind
+        source: /mnt/tank/documents
+        target: /data/documents
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /mnt/tank/photos
+        target: /data/photos
+        read_only: true
+        bind:
+          create_host_path: false
+
+    # The app runs as TrueNAS's built-in "apps" user (568:568), not root. It
+    # must be able to write the two state folders above and read every
+    # dataset under /data: give "apps" an ACL entry in each dataset's
+    # permissions, or chown the two state folders to 568:568. The app's logs
+    # name any folder it can't use.
+
+    # How long docker stop waits for the app to stop its work cleanly.
+    stop_grace_period: 30s

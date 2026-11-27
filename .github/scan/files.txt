@@ -1,0 +1,30 @@
+# Every file in the public store repository (hostpapa/ddbbackup-truenas), and
+# where publish/publish_store.sh takes it from (DDB-457). Nothing else is
+# published: a new file goes out only once it is added here, and the gate
+# (publish/gate.sh) fails if the repository holds anything not listed.
+#
+#   src:<path>   from the source repository (published as just "src")
+#   ver:<path>   from the source repository, with {ver} replaced by the
+#                version (published as just "ver")
+#   list         this list
+#
+# The image and its source packages aren't here: they are the release's
+# assets (with docker-compose.yml, as published here), and the release
+# workflow pushes the image to ghcr.io.
+
+README.md                            src
+docker-compose.yml                   ver
+
+.github/CODEOWNERS                   src
+.github/workflows/scan.yml           src
+.github/workflows/release.yml        src
+.github/scan/files.txt               list
+.github/scan/gate.sh                 src
+.github/scan/get-gitleaks.sh         src
+.github/scan/custom_rules.py         src
+.github/scan/gitleaks-config.toml    src
+.github/scan/image_unpack.py         src
+.github/scan/image_os_check.py       src
+.github/scan/image-generated.txt     src
+.github/scan/RPM-GPG-KEY-AlmaLinux-8 src
+.github/scan/registry.sh             src

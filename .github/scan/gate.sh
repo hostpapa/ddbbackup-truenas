@@ -97,6 +97,14 @@ fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
+# rpm built with Sequoia (Ubuntu 26.04's rpm 6, say) refuses AlmaLinux 8's
+# older key: its self-signatures use SHA-1. Here, and only for rpm, SHA-1 is
+# accepted in key self-signatures, so that key imports; package signatures
+# still need a collision-resistant hash. The keys themselves are pinned
+# (RPM-GPG-KEY-AlmaLinux-8, with their fingerprints in publish/README.md).
+# Other rpm builds ignore the setting.
+printf '[hash_algorithms]\nsha1.second_preimage_resistance = "always"\n' > "$WORK/rpm-sequoia.toml"
+export RPM_SEQUOIA_CRYPTO_POLICY="$WORK/rpm-sequoia.toml"
 PROBLEMS=0
 problem() { echo "FAIL: $*"; PROBLEMS=$((PROBLEMS + 1)); }
 # A path to print: spaces, colons and control characters become "?". The

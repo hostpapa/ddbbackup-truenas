@@ -1,4 +1,4 @@
-# Data Deposit Box for TrueNAS SCALE, version 0.1.398.
+# Data Deposit Box for TrueNAS SCALE, version 0.1.412.
 #
 # Install: Apps > Discover Apps > (menu) > Install via YAML, and paste this
 # file. TrueNAS SCALE 24.10 "Electric Eel" and later only; earlier releases
@@ -11,7 +11,7 @@ services:
   ddbbackup:
     # Update: paste the newer version's file (keeping your paths), or change
     # the version at the end of this line, then Save.
-    image: ghcr.io/hostpapa/ddbbackup-truenas:0.1.398
+    image: ghcr.io/hostpapa/ddbbackup-truenas:0.1.412
     container_name: ddbbackup
     restart: unless-stopped
     # No privileges beyond the ones it starts with, and no Linux

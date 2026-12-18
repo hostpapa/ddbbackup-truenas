@@ -69,12 +69,23 @@ import zlib
 
 MAX_META = 1024 * 1024
 problems = 0
+# What problem() says it's about. webui_unpack.py, which uses this file's
+# checks for a package's page, sets its own.
+LABEL = "image"
 
 
 def problem(msg):
     global problems
     problems += 1
-    print(f"image: {msg}")
+    print(f"{LABEL}: {msg}")
+
+
+def shown(name):
+    """A name to print, as gate.sh's shown() prints one: spaces, colons and
+    control characters become "?". The gate's redaction masks a key file's
+    name a path at a time, and a path ends at a space, a colon or a line
+    break, so a name must reach it whole."""
+    return re.sub(r"[\s:\x00-\x1f\x7f]", "?", str(name))
 
 
 def clean_name(name):
@@ -235,9 +246,9 @@ def check_entry(m, rel, what, inside):
     """True if the entry may be read as tarfile reads it, having said why
     not otherwise."""
     if m.issparse():
-        problem(f"{what}: {m.name!r} is a sparse file")
+        problem(f"{what}: {shown(m.name)} is a sparse file")
     elif rel is None:
-        problem(f"{what}: a path outside {inside}: {m.name!r}")
+        problem(f"{what}: a path outside {inside}: {shown(m.name)}")
     elif rel == "" and not m.isdir():
         problem(f"{what}: an entry with no name (type {m.type!r})")
     else:
@@ -249,13 +260,13 @@ def layer_path(dest, rel, seen, what):
     """True if the entry at rel may be unpacked, having said why not
     otherwise."""
     if rel in seen:
-        problem(f"{what}: {rel} twice")
+        problem(f"{what}: {shown(rel)} twice")
         return False
     seen.add(rel)
     if os.path.basename(rel).startswith(".wh."):
-        problem(f"{what}: a whiteout, {rel}: an earlier layer's file stays in the image")
+        problem(f"{what}: a whiteout, {shown(rel)}: an earlier layer's file stays in the image")
     elif through_link(dest, rel):
-        problem(f"{what}: {rel} goes through a symlink")
+        problem(f"{what}: {shown(rel)} goes through a symlink")
     else:
         return True
     return False
@@ -278,7 +289,7 @@ def unpack_layer(blob, dest, first, headers, raw_headers):
             try:
                 f, l = unpack_member(tar, m, dest, rel, seen, first)
             except OSError as e:
-                problem(f"{what}: can't unpack {rel}: {e.strerror}")
+                problem(f"{what}: can't unpack {shown(rel)}: {e.strerror}")
                 continue
             files += f
             links += l
@@ -307,13 +318,13 @@ def unpack_member(tar, m, dest, rel, seen, first):
         target = clean_name(m.linkname)
         tpath = os.path.join(dest, target) if target else None
         if not tpath or target not in seen or not os.path.isfile(tpath) or os.path.islink(tpath):
-            problem(f"{os.path.basename(dest)}: {rel} is a hard link to {m.linkname!r}, not an earlier file of this layer")
+            problem(f"{os.path.basename(dest)}: {shown(rel)} is a hard link to {shown(m.linkname)}, not an earlier file of this layer")
             return 0, 0
         shutil.copyfile(tpath, path)
         os.chmod(path, os.stat(tpath).st_mode & 0o777)
         return 1, 0
     if not (first and rel == "dev/null" and m.ischr()):
-        problem(f"{os.path.basename(dest)}: {rel} is a device, fifo or socket")
+        problem(f"{os.path.basename(dest)}: {shown(rel)} is a device, fifo or socket")
     return 0, 0
 
 
@@ -331,13 +342,13 @@ def unpack_outer(image, raw, headers, raw_headers):
             if not check_entry(m, rel, "the tarball", "it") or m.isdir():
                 continue
             if not m.isreg():
-                problem(f"{rel} in the tarball is not a plain file")
+                problem(f"{shown(rel)} in the tarball is not a plain file")
                 continue
             if rel in names:
-                problem(f"{rel} twice in the tarball")
+                problem(f"{shown(rel)} twice in the tarball")
                 continue
             if through_link(raw, rel):
-                problem(f"{rel} goes through a symlink")
+                problem(f"{shown(rel)} goes through a symlink")
                 continue
             path = os.path.join(raw, rel)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -368,7 +379,7 @@ def read_manifest(raw, names):
         return None
     for rel in [config] + layers:
         if not isinstance(rel, str) or clean_name(rel) not in names:
-            problem(f"the manifest names {rel!r}, which isn't in the tarball")
+            problem(f"the manifest names {shown(rel)}, which isn't in the tarball")
             return None
     if len({clean_name(rel) for rel in layers}) != len(layers):
         problem("the manifest lists a layer twice")
@@ -410,7 +421,7 @@ def main(argv):
     config, layers, ids = found
     for n, (rel, want) in enumerate(zip(layers, ids)):
         if diff_id(os.path.join(raw, clean_name(rel))) != want:
-            problem(f"layer{n} ({rel}) isn't the layer the configuration names")
+            problem(f"layer{n} ({shown(rel)}) isn't the layer the configuration names")
     # Every other file of the tarball at its own path: two can't land on one.
     layer_names = {clean_name(rel) for rel in layers}
     for rel in names:
@@ -418,7 +429,7 @@ def main(argv):
             continue
         src = os.path.join(raw, rel)
         if os.path.getsize(src) > MAX_META:
-            problem(f"{rel} is over 1 MiB, and isn't one of the image's layers")
+            problem(f"{shown(rel)} is over 1 MiB, and isn't one of the image's layers")
             continue
         dst = os.path.join(out, "meta", rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)

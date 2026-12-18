@@ -46,7 +46,11 @@
 #      MiniDebugInfo or stabs).
 #   4. No spaces, colons or control characters in file names, and no
 #      archives or compressed files (the scans below would see only packed
-#      bytes).
+#      bytes). The one exception is a package's usr/local/<app>/webui.bz2,
+#      the page TerraMaster's .sock mode needs: it is unpacked, may hold only
+#      files and folders inside it, nothing a tar or bzip2 reader skips, and
+#      no path twice; its files, and its tar headers as text, get every
+#      check here.
 #   5. gitleaks (its default rules) on a view of everything: text files as
 #      they are, every other file as its strings, each under a neutral name
 #      (f000001.txt) so none of gitleaks' default path exclusions applies,
@@ -251,11 +255,45 @@ check_package() {
   echo "$(find "$dir" -type f -printf . | wc -c) files, $n ELF"
 }
 
+# unpack_webui <unpacked package>: TerraMaster's .sock mode needs the app's
+# page as usr/local/<app>/webui.bz2, a bzip2 tar (TOS 7 guide 8.3.2.2,
+# DDB-447). It is the one archive a package may hold. webui_unpack.py unpacks
+# each one into webui.bz2.d in its place, so its files get the package's
+# checks and scans, and writes webui.bz2.headers.txt beside it: every byte
+# of the tar but its files' content, scanned too. It refuses one with
+# anything a tar or bzip2 reader would skip (data after the end, a path
+# twice), with anything but files and folders inside it, or with a
+# webui.bz2.d or webui.bz2.headers.txt of the package's own beside it, which
+# its unpacked copy would replace before the scan. A webui.bz2
+# that isn't bzip2, or that is refused, stays as it is, and check 4 refuses
+# it too; so does a webui.bz2 anywhere else.
+unpack_webui() {
+  local dir=$1 a name
+  # Through a link, the page found and unpacked would be outside the
+  # package: none on the way to usr/local (check 2 refuses the link). find
+  # follows no link below where it starts, and -type f takes no link.
+  [ -d "$dir/usr/local" ] && [ ! -L "$dir/usr" ] && [ ! -L "$dir/usr/local" ] || return 0
+  list_into "$WORK/webui" "the webui.bz2 archives" find "$dir/usr/local" -mindepth 2 -maxdepth 2 -type f -name webui.bz2 -print0
+  while IFS= read -r -d '' a; do
+    name=$(shown "${a#"$STRIP"}")
+    if [ "$(file -b --mime-type "$a")" != application/x-bzip2 ]; then
+      problem "not bzip2: $name"
+      continue
+    fi
+    if ! python3 -I "$HERE/webui_unpack.py" "$a" "$a.d" "$a.headers.txt" "$name"; then
+      problem "$name can't be checked as it is (above)"
+      continue
+    fi
+    rm -f "$a"
+  done < "$WORK/webui"
+}
+
 if [ -n "$DEB" ]; then
   title "Package: $DEB"
   mkdir -p "$WORK/deb/DEBIAN"
   dpkg-deb -x "$DEB" "$WORK/deb"
   dpkg-deb -e "$DEB" "$WORK/deb/DEBIAN"
+  unpack_webui "$WORK/deb"
   check_package "$WORK/deb" "the package"
   make_view "$WORK/deb" deb package
 fi
